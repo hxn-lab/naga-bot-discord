@@ -3498,38 +3498,47 @@ async def _duco_api_get(path: str, params: dict | None = None, retries: int = 3,
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
+            log.info("🌐 [DUCO API] Gửi request: GET %s (lần %s/%s)...", url, attempt + 1, retries)
             async with aiohttp.ClientSession(headers=DUCO_HTTP_HEADERS) as session:
                 async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+                    status = resp.status
                     raw = await resp.text()
+                    log.info("📥 [DUCO API] Nhận response: HTTP %s | Độ dài body: %s ký tự", status, len(raw))
+                    if status != 200:
+                        log.warning("⚠️ [DUCO API] HTTP Status không bình thường: %s | Nội dung: %r", status, raw[:300])
                     if not raw or not raw.strip():
-                        raise RuntimeError(f"DUCO API trả về body rỗng (HTTP {resp.status}) tại {url}")
+                        raise RuntimeError(f"DUCO API trả về body rỗng (HTTP {status}) tại {url}")
                     try:
                         data = json.loads(raw)
                     except json.JSONDecodeError as e:
                         raise RuntimeError(
-                            f"DUCO API trả về non-JSON (HTTP {resp.status}) tại {url}: {raw[:200]!r}"
+                            f"DUCO API trả về non-JSON/HTML (HTTP {status}) tại {url}: {raw[:300]!r}"
                         ) from e
             if not isinstance(data, dict):
-                raise RuntimeError(f"Unexpected response from DUCO API ({url}): {data!r}")
+                raise RuntimeError(f"Cấu trúc response không phải dict JSON ({url}): {data!r}")
             return data
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             last_error = e
+            log.warning("⚠️ [DUCO API] Lỗi kết nối mạng ở lần %s/%s: %s: %s", attempt + 1, retries, type(e).__name__, e)
             if attempt < retries - 1:
                 await asyncio.sleep(2)
         except RuntimeError as e:
             last_error = e
+            log.warning("⚠️ [DUCO API] Lỗi phản hồi ở lần %s/%s: %s", attempt + 1, retries, e)
             if attempt < retries - 1:
                 await asyncio.sleep(2)
-    raise TimeoutError(f"Không thể kết nối DUCO API ({url}) sau {retries} lần thử: {last_error}")
+    raise TimeoutError(f"Không thể kết nối DUCO API ({url}) sau {retries} lần thử: {type(last_error).__name__}: {last_error}")
 
 
 async def _verify_duco_wallet(duco_username: str) -> bool | None:
     for path in (f"/users/{duco_username}", f"/balances/{duco_username}"):
         try:
             data = await _duco_api_get(path)
-        except Exception:
+        except Exception as e:
+            log.warning("⚠️ [DUCO API] _verify_duco_wallet(%s) endpoint %s thất bại: %s", duco_username, path, e)
             continue
         if data.get("success") is False:
+            log.info("ℹ️ [DUCO API] Ví %s không tồn tại (success=False từ %s)", duco_username, path)
             return False
         if data.get("success") is True:
             return True
@@ -3540,40 +3549,53 @@ async def _verify_duco_wallet(duco_username: str) -> bool | None:
 
 
 async def _get_wallet_balance(duco_username: str) -> float | None:
+    errors = []
     for path in (f"/balances/{duco_username}", f"/users/{duco_username}"):
         try:
             data = await _duco_api_get(path)
         except Exception as e:
-            log.warning("DUCO API endpoint %s thất bại cho %s: %s", path, duco_username, e)
+            msg = f"{path} -> {type(e).__name__}: {e}"
+            errors.append(msg)
+            log.warning("⚠️ [DUCO API] _get_wallet_balance(%s) endpoint %s thất bại: %s", duco_username, path, e)
             continue
         if data.get("success") is False:
+            log.info("ℹ️ [DUCO API] Phản hồi success=False từ %s cho ví %s: %s", path, duco_username, data)
             continue
 
         # Format 1: /balances/<username> -> {"success": true, "result": {"balance": 12.3}} hoặc {"success": true, "balance": 12.3}
         if "balance" in data:
             try:
-                return float(data["balance"])
+                bal = float(data["balance"])
+                log.info("✅ [DUCO API] Lấy số dư ví %s thành công từ %s: %s DUCO", duco_username, path, bal)
+                return bal
             except (ValueError, TypeError):
                 pass
         result = data.get("result")
         if isinstance(result, dict):
-            # Có thể là result: {"balance": 12.3} hoặc result: {"balance": {"balance": 12.3}}
             bal_obj = result.get("balance")
             if isinstance(bal_obj, (int, float, str)):
                 try:
-                    return float(bal_obj)
+                    bal = float(bal_obj)
+                    log.info("✅ [DUCO API] Lấy số dư ví %s thành công từ %s: %s DUCO", duco_username, path, bal)
+                    return bal
                 except (ValueError, TypeError):
                     pass
             elif isinstance(bal_obj, dict) and "balance" in bal_obj:
                 try:
-                    return float(bal_obj["balance"])
+                    bal = float(bal_obj["balance"])
+                    log.info("✅ [DUCO API] Lấy số dư ví %s thành công từ %s: %s DUCO", duco_username, path, bal)
+                    return bal
                 except (ValueError, TypeError):
                     pass
         elif isinstance(result, (int, float, str)):
             try:
-                return float(result)
+                bal = float(result)
+                log.info("✅ [DUCO API] Lấy số dư ví %s thành công từ %s: %s DUCO", duco_username, path, bal)
+                return bal
             except (ValueError, TypeError):
                 pass
+    if errors:
+        raise RuntimeError(" | ".join(errors))
     return None
 
 
