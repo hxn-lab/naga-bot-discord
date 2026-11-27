@@ -3484,9 +3484,7 @@ async def mutebot_error(ctx: commands.Context, error: commands.CommandError):
 
 
 
-DUCO_API_BASE = "https://api.duinocoin.com"
-DUCO_API_V3 = f"{DUCO_API_BASE}/v3"
-DUCO_USER_API = f"{DUCO_API_V3}/users/{{username}}"
+DUCO_API_BASE = "https://server.duinocoin.com"
 
 
 DUCO_HTTP_HEADERS = {
@@ -3495,8 +3493,8 @@ DUCO_HTTP_HEADERS = {
 }
 
 
-async def _duco_api_get(path: str, params: dict | None = None, retries: int = 3, timeout: int = 15, base: str | None = None) -> dict:
-    url = f"{base or DUCO_API_V3}{path}"
+async def _duco_api_get(path: str, params: dict | None = None, retries: int = 3, timeout: int = 15) -> dict:
+    url = f"{DUCO_API_BASE}{path}"
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
@@ -3526,36 +3524,56 @@ async def _duco_api_get(path: str, params: dict | None = None, retries: int = 3,
 
 
 async def _verify_duco_wallet(duco_username: str) -> bool | None:
-    # API v3: GET /v3/users/{username}  → {"success": true, "result": {"balance": ...}}
-    try:
-        data = await _duco_api_get(f"/users/{duco_username}")
-    except Exception:
-        return None
-    if data.get("success") is False:
-        return False
-    result = data.get("result") or data
-    if isinstance(result, dict):
-        return result.get("balance") is not None or bool(result.get("username"))
-    return bool(data.get("success"))
+    for path in (f"/users/{duco_username}", f"/balances/{duco_username}"):
+        try:
+            data = await _duco_api_get(path)
+        except Exception:
+            continue
+        if data.get("success") is False:
+            return False
+        if data.get("success") is True:
+            return True
+        result = data.get("result")
+        if isinstance(result, dict) and (result.get("balance") is not None or result.get("username")):
+            return True
+    return None
 
 
 async def _get_wallet_balance(duco_username: str) -> float | None:
-    # API v3: GET /v3/users/{username}  → {"success": true, "result": {"balance": "12.34"}}
-    try:
-        data = await _duco_api_get(f"/users/{duco_username}")
-    except Exception as e:
-        log.warning("DUCO API _get_wallet_balance thất bại cho %s: %s", duco_username, e)
-        return None
-    if data.get("success") is False:
-        return None
-    result = data.get("result") or data
-    if isinstance(result, dict):
-        bal = result.get("balance")
-        if bal is not None:
+    for path in (f"/balances/{duco_username}", f"/users/{duco_username}"):
+        try:
+            data = await _duco_api_get(path)
+        except Exception as e:
+            log.warning("DUCO API endpoint %s thất bại cho %s: %s", path, duco_username, e)
+            continue
+        if data.get("success") is False:
+            continue
+
+        # Format 1: /balances/<username> -> {"success": true, "result": {"balance": 12.3}} hoặc {"success": true, "balance": 12.3}
+        if "balance" in data:
             try:
-                return float(bal)
+                return float(data["balance"])
             except (ValueError, TypeError):
-                return None
+                pass
+        result = data.get("result")
+        if isinstance(result, dict):
+            # Có thể là result: {"balance": 12.3} hoặc result: {"balance": {"balance": 12.3}}
+            bal_obj = result.get("balance")
+            if isinstance(bal_obj, (int, float, str)):
+                try:
+                    return float(bal_obj)
+                except (ValueError, TypeError):
+                    pass
+            elif isinstance(bal_obj, dict) and "balance" in bal_obj:
+                try:
+                    return float(bal_obj["balance"])
+                except (ValueError, TypeError):
+                    pass
+        elif isinstance(result, (int, float, str)):
+            try:
+                return float(result)
+            except (ValueError, TypeError):
+                pass
     return None
 
 
@@ -3571,7 +3589,6 @@ async def _get_house_balance() -> float:
 async def _send_real_duco(recipient_username: str, amount: float) -> None:
     if not BOT_DUCO_USERNAME or not BOT_DUCO_PASSWORD:
         raise RuntimeError("Thiếu BOT_DUCO_USERNAME / BOT_DUCO_PASSWORD trong file .env.")
-    # API v3 transaction endpoint vẫn ở /transaction (không có /v3/)
     data = await _duco_api_get(
         "/transaction",
         params={
@@ -3582,7 +3599,6 @@ async def _send_real_duco(recipient_username: str, amount: float) -> None:
             "memo": "Naga Bot withdraw",
         },
         timeout=20,
-        base=DUCO_API_BASE,  # dùng base URL không có /v3
     )
     if not data.get("success"):
         server_reason = data.get("message") or data.get("result") or data
@@ -3592,8 +3608,7 @@ async def _send_real_duco(recipient_username: str, amount: float) -> None:
 
 
 async def _get_recent_transactions(username: str, limit: int = 40) -> list[dict]:
-    # API v3: /v3/users/{username} có transactions trong result.transactions
-    for path in (f"/users/{username}", f"/transactions/{username}"):
+    for path in (f"/user_transactions/{username}?limit={limit}", f"/users/{username}", f"/transactions/{username}"):
         try:
             data = await _duco_api_get(path)
         except Exception:
