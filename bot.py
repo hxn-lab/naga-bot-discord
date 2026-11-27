@@ -55,9 +55,12 @@ async def access_log_middleware(request, handler):
     return response
 
 async def handle_ping(request):
-    return web.Response(text="Bot is running!")
+    return web.Response(text=LOG_PAGE_HTML, content_type="text/html", headers={"Cache-Control": "no-store"})
 
 def _log_access_allowed(request) -> bool:
+    # Cho phép xem log trực tiếp mà không bắt buộc token
+    if not LOG_WEB_TOKEN_FROM_ENV:
+        return True
     return hmac.compare_digest(request.query.get("token", "").encode(), LOG_WEB_TOKEN.encode())
 
 LOG_PAGE_HTML = """<!DOCTYPE html>
@@ -169,7 +172,7 @@ discord_log = logging.getLogger("bot.discord")
 
 
 class WebLogBuffer(logging.Handler):
-    def __init__(self, capacity: int = 1000):
+    def __init__(self, capacity: int = 5000):
         super().__init__()
         self.records = deque(maxlen=capacity)
 
@@ -184,6 +187,25 @@ web_log_buffer = WebLogBuffer()
 web_log_buffer.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)-12s | %(message)s", "%Y-%m-%d %H:%M:%S"))
 logging.getLogger().addHandler(web_log_buffer)
 
+# Chuyển stdout/stderr (print) vào logger để in toàn bộ ra web log
+class PrintToLog:
+    def __init__(self, logger, level):
+        self.logger = logger
+        self.level = level
+        self._stdout = sys.stdout
+
+    def write(self, buf):
+        for line in buf.rstrip().splitlines():
+            if line.strip():
+                self.logger.log(self.level, line.strip())
+        self._stdout.write(buf)
+
+    def flush(self):
+        self._stdout.flush()
+
+sys.stdout = PrintToLog(logging.getLogger("stdout"), logging.INFO)
+sys.stderr = PrintToLog(logging.getLogger("stderr"), logging.ERROR)
+
 MONGO_URI = os.getenv("MONGO_URI")
 MONGO_RETRY_COOLDOWN_SECONDS = 30
 db = None
@@ -193,7 +215,12 @@ state_col = None
 
 if MONGO_URI:
     try:
-        mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=3000)
+        mongo_client = MongoClient(
+            MONGO_URI,
+            serverSelectionTimeoutMS=10000,
+            connectTimeoutMS=10000,
+            socketTimeoutMS=10000,
+        )
         mongo_client.admin.command("ping")
         db = mongo_client["naga_bot_db"]
         economy_col = db["economy"]
@@ -607,7 +634,7 @@ def _load_economy() -> dict:
 def _save_economy_to_disk(data: dict) -> None:
     tmp_path = ECONOMY_FILE + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=2, ensure_ascii=False)
     os.replace(tmp_path, ECONOMY_FILE)
     _sync_users_to_mongodb(economy_col, data)
 
@@ -3457,46 +3484,79 @@ async def mutebot_error(ctx: commands.Context, error: commands.CommandError):
 
 
 
-DUCO_API_BASE = "https://server.duinocoin.com"
-DUCO_USER_API = f"{DUCO_API_BASE}/users/{{username}}"
+DUCO_API_BASE = "https://api.duinocoin.com"
+DUCO_API_V3 = f"{DUCO_API_BASE}/v3"
+DUCO_USER_API = f"{DUCO_API_V3}/users/{{username}}"
 
 
-async def _duco_api_get(path: str, params: dict | None = None, retries: int = 3, timeout: int = 12) -> dict:
-    url = f"{DUCO_API_BASE}{path}"
+DUCO_HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 NagaBot/2.0",
+    "Accept": "application/json, text/plain, */*",
+}
+
+
+async def _duco_api_get(path: str, params: dict | None = None, retries: int = 3, timeout: int = 15, base: str | None = None) -> dict:
+    url = f"{base or DUCO_API_V3}{path}"
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(headers=DUCO_HTTP_HEADERS) as session:
                 async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                    data = await resp.json(content_type=None)
+                    raw = await resp.text()
+                    if not raw or not raw.strip():
+                        raise RuntimeError(f"DUCO API trả về body rỗng (HTTP {resp.status}) tại {url}")
+                    try:
+                        data = json.loads(raw)
+                    except json.JSONDecodeError as e:
+                        raise RuntimeError(
+                            f"DUCO API trả về non-JSON (HTTP {resp.status}) tại {url}: {raw[:200]!r}"
+                        ) from e
             if not isinstance(data, dict):
-                raise RuntimeError(f"Unexpected response from DUCO API ({path}): {data!r}")
+                raise RuntimeError(f"Unexpected response from DUCO API ({url}): {data!r}")
             return data
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             last_error = e
             if attempt < retries - 1:
                 await asyncio.sleep(2)
-    raise TimeoutError(f"Could not reach the DUCO API ({path}) after {retries} attempts: {last_error}")
+        except RuntimeError as e:
+            last_error = e
+            if attempt < retries - 1:
+                await asyncio.sleep(2)
+    raise TimeoutError(f"Không thể kết nối DUCO API ({url}) sau {retries} lần thử: {last_error}")
 
 
 async def _verify_duco_wallet(duco_username: str) -> bool | None:
+    # API v3: GET /v3/users/{username}  → {"success": true, "result": {"balance": ...}}
     try:
         data = await _duco_api_get(f"/users/{duco_username}")
     except Exception:
         return None
-
-    if "success" in data:
-        return bool(data["success"])
-    result = data.get("result")
-    return bool(result and (result.get("balance") is not None or result.get("username")))
+    if data.get("success") is False:
+        return False
+    result = data.get("result") or data
+    if isinstance(result, dict):
+        return result.get("balance") is not None or bool(result.get("username"))
+    return bool(data.get("success"))
 
 
 async def _get_wallet_balance(duco_username: str) -> float | None:
-    data = await _duco_api_get(f"/balances/{duco_username}")
-    if not data.get("success"):
+    # API v3: GET /v3/users/{username}  → {"success": true, "result": {"balance": "12.34"}}
+    try:
+        data = await _duco_api_get(f"/users/{duco_username}")
+    except Exception as e:
+        log.warning("DUCO API _get_wallet_balance thất bại cho %s: %s", duco_username, e)
         return None
-    result = data.get("result") or {}
-    return float(result.get("balance", 0.0))
+    if data.get("success") is False:
+        return None
+    result = data.get("result") or data
+    if isinstance(result, dict):
+        bal = result.get("balance")
+        if bal is not None:
+            try:
+                return float(bal)
+            except (ValueError, TypeError):
+                return None
+    return None
 
 
 async def _get_house_balance() -> float:
@@ -3511,6 +3571,7 @@ async def _get_house_balance() -> float:
 async def _send_real_duco(recipient_username: str, amount: float) -> None:
     if not BOT_DUCO_USERNAME or not BOT_DUCO_PASSWORD:
         raise RuntimeError("Thiếu BOT_DUCO_USERNAME / BOT_DUCO_PASSWORD trong file .env.")
+    # API v3 transaction endpoint vẫn ở /transaction (không có /v3/)
     data = await _duco_api_get(
         "/transaction",
         params={
@@ -3521,6 +3582,7 @@ async def _send_real_duco(recipient_username: str, amount: float) -> None:
             "memo": "Naga Bot withdraw",
         },
         timeout=20,
+        base=DUCO_API_BASE,  # dùng base URL không có /v3
     )
     if not data.get("success"):
         server_reason = data.get("message") or data.get("result") or data
@@ -3530,7 +3592,8 @@ async def _send_real_duco(recipient_username: str, amount: float) -> None:
 
 
 async def _get_recent_transactions(username: str, limit: int = 40) -> list[dict]:
-    for path in (f"/transactions/{username}", f"/users/{username}"):
+    # API v3: /v3/users/{username} có transactions trong result.transactions
+    for path in (f"/users/{username}", f"/transactions/{username}"):
         try:
             data = await _duco_api_get(path)
         except Exception:
@@ -3538,7 +3601,7 @@ async def _get_recent_transactions(username: str, limit: int = 40) -> list[dict]
         for container in (data, data.get("result") if isinstance(data.get("result"), dict) else None):
             if not isinstance(container, dict):
                 continue
-            for key in ("result", "transactions", "txs", "history"):
+            for key in ("transactions", "txs", "history", "result"):
                 val = container.get(key)
                 if isinstance(val, list):
                     return val[:limit]
