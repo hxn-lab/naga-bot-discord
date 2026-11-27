@@ -3484,7 +3484,7 @@ async def mutebot_error(ctx: commands.Context, error: commands.CommandError):
 
 
 
-DUCO_API_BASE = "https://server.duinocoin.com"
+DUCO_API_BASE = os.getenv("DUCO_API_BASE", "https://server.duinocoin.com")
 
 
 DUCO_HTTP_HEADERS = {
